@@ -10,6 +10,77 @@ import os
 from prettytable import PrettyTable
 import time
 
+
+def detect_face_mask(frame_rgb, H, W, face_scale=1.3):
+    """
+    用 OpenCV DNN 人脸检测器在 frame_rgb 上检测人脸，
+    返回 (H, W) 的 binary mask，人脸区域=255，其余=0。
+    如果检测不到人脸，返回 None。
+    
+    Args:
+        frame_rgb: (H, W, 3) uint8 或 float32 RGB 图像
+        H, W: 目标 mask 尺寸（可能与 frame_rgb 不同）
+        face_scale: 人脸框扩大倍数 (1.0=紧贴, 1.5=宽松)
+    """
+    img = frame_rgb.copy()
+    if img.dtype != np.uint8:
+        img = np.clip(img, 0, 255).astype(np.uint8)
+    
+    # 尝试用 MediaPipe（如果安装了的话）
+    try:
+        import mediapipe as mp
+        mp_face_mesh = mp.solutions.face_mesh
+        with mp_face_mesh.FaceMesh(
+            static_image_mode=True,
+            max_num_faces=1,
+            min_detection_confidence=0.3,
+        ) as face_mesh:
+            results = face_mesh.process(img)
+            if results.multi_face_landmarks:
+                landmarks = results.multi_face_landmarks[0]
+                pts = np.array([(lm.x * W, lm.y * H) for lm in landmarks.landmark], dtype=np.float32)
+                
+                # 用凸包做 mask
+                hull = cv2.convexHull(pts.astype(np.int32))
+                
+                # 扩大区域
+                cx, cy = pts.mean(axis=0)
+                hull_expanded = ((hull.astype(np.float32) - [cx, cy]) * face_scale + [cx, cy]).astype(np.int32)
+                
+                mask = np.zeros((H, W), dtype=np.uint8)
+                cv2.fillConvexPoly(mask, hull_expanded, 255)
+                return mask
+    except (ImportError, AttributeError, Exception):
+        pass
+    
+    # 回退：用 OpenCV Haar Cascade
+    gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+    cascade_path = cv2.data.haarcascades + 'haarcascade_frontalface_default.xml'
+    face_cascade = cv2.CascadeClassifier(cascade_path)
+    faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(50, 50))
+    
+    if len(faces) == 0:
+        return None
+    
+    # 取最大的脸
+    areas = [w * h for (x, y, w, h) in faces]
+    idx = np.argmax(areas)
+    x, y, w, h = faces[idx]
+    
+    # 扩大区域
+    cx, cy = x + w / 2, y + h / 2
+    w_new, h_new = w * face_scale, h * face_scale
+    x_new = int(max(0, cx - w_new / 2))
+    y_new = int(max(0, cy - h_new / 2))
+    x_end = int(min(W, cx + w_new / 2))
+    y_end = int(min(H, cy + h_new / 2))
+    
+    mask = np.zeros((H, W), dtype=np.uint8)
+    mask[y_new:y_end, x_new:x_end] = 255
+    
+    return mask
+
+
 def read_mp4(name_path):
     vidcap = cv2.VideoCapture(name_path)
     framerate = int(round(vidcap.get(cv2.CAP_PROP_FPS)))
@@ -149,7 +220,38 @@ def forward_video(rgbs, framerate, model, args):
     visconfs_e = visconf_maps_e[:,:,:,::rate,::rate].reshape(B,T,2,-1).permute(0,1,3,2) # B,T,N,2
 
     xy0 = trajs_e[0,0].cpu().numpy()
-    colors = utils.improc.get_2d_colors(xy0, H, W)
+
+    # 人脸区域过滤
+    if args.face_only:
+        face_mask = detect_face_mask(rgbs[0, 0].permute(1, 2, 0).cpu().numpy(), H, W, args.face_scale)
+        if face_mask is not None:
+            # xy0 是 (N, 2)，取每个点在 mask 中的值
+            x_idx = np.clip(xy0[:, 0].astype(int), 0, W - 1)
+            y_idx = np.clip(xy0[:, 1].astype(int), 0, H - 1)
+            in_face = face_mask[y_idx, x_idx] > 0
+            face_count = in_face.sum()
+            print(f'[face_only] 检测到人脸，保留 {face_count}/{len(in_face)} 个点')
+            if face_count > 100:
+                trajs_e = trajs_e[:, :, in_face]
+                visconfs_e = visconfs_e[:, :, in_face]
+                xy0 = xy0[in_face]
+            else:
+                print('[face_only] 人脸区域点太少，使用全部点')
+        else:
+            print('[face_only] 未检测到人脸，使用全部点')
+
+    # face_only 模式下，用人脸区域的局部坐标重新映射颜色
+    if args.face_only and xy0.shape[0] > 0:
+        x_min, y_min = xy0.min(axis=0)
+        x_max, y_max = xy0.max(axis=0)
+        face_w = max(x_max - x_min, 1)
+        face_h = max(y_max - y_min, 1)
+        xy0_local = xy0.copy()
+        xy0_local[:, 0] = (xy0[:, 0] - x_min) / face_w * W
+        xy0_local[:, 1] = (xy0[:, 1] - y_min) / face_h * H
+        colors = utils.improc.get_2d_colors(xy0_local, H, W)
+    else:
+        colors = utils.improc.get_2d_colors(xy0, H, W)
 
     fn = args.mp4_path.split('/')[-1].split('.')[0]
     rgb_out_f = './pt_vis_%s_rate%d_q%d.mp4' % (fn, rate, args.query_frame)
@@ -179,7 +281,7 @@ def forward_video(rgbs, framerate, model, args):
     print('finished writing; %.2f seconds / %d frames; %d fps' % (ftime, T, round(T/ftime)))
         
     print('writing mp4')
-    os.system('/usr/bin/ffmpeg -y -hide_banner -loglevel error -f image2 -framerate %d -pattern_type glob -i "./%s/*.jpg" -c:v libx264 -crf 20 -pix_fmt yuv420p %s' % (framerate, temp_dir, rgb_out_f))
+    os.system('/usr/bin/ffmpeg -y -hide_banner -loglevel error -f image2 -framerate %d -pattern_type glob -i "./%s/*.jpg" -c:v libopenh264 -crf 20 -pix_fmt yuv420p %s' % (framerate, temp_dir, rgb_out_f))
 
     # # flow vis
     # rgb_out_f = './flow_vis.mp4'
@@ -269,6 +371,8 @@ if __name__ == "__main__":
     parser.add_argument("--vstack", action='store_true', default=False) # whether to stack the input and output in the mp4
     parser.add_argument("--hstack", action='store_true', default=False) # whether to stack the input and output in the mp4
     parser.add_argument("--tiny", action='store_true', default=False) # whether to use the tiny model
+    parser.add_argument("--face_only", action='store_true', default=False) # 只可视化人脸区域的追踪点
+    parser.add_argument("--face_scale", type=float, default=1.3) # 人脸区域扩大倍数 (1.0=紧贴, 1.5=宽松)
     args = parser.parse_args()
 
     from nets.alltracker import Net;
