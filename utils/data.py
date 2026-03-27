@@ -89,6 +89,8 @@ class VideoData:
     trajs: torch.Tensor  # B,S,N,2
     visibs: torch.Tensor  # B,S,N
     valids: Optional[torch.Tensor] = None  # B,S,N
+    trajs3d: Optional[torch.Tensor] = None  # B,S,N,3
+    trajs3d_valids: Optional[torch.Tensor] = None  # B,S,N
     dname: Optional[str] = None
 
 
@@ -101,10 +103,19 @@ def collate_fn(batch):
     visibs = torch.stack([b.visibs for b in batch], dim=0)
     dname = [b.dname for b in batch]
 
+    trajs3d = None
+    trajs3d_valids = None
+    if batch and getattr(batch[0], "trajs3d", None) is not None:
+        trajs3d = torch.stack([b.trajs3d for b in batch], dim=0)
+    if batch and getattr(batch[0], "trajs3d_valids", None) is not None:
+        trajs3d_valids = torch.stack([b.trajs3d_valids for b in batch], dim=0)
+
     return VideoData(
         video=video,
         trajs=trajs,
         visibs=visibs,
+        trajs3d=trajs3d,
+        trajs3d_valids=trajs3d_valids,
         dname=dname,
     )
 
@@ -119,6 +130,12 @@ def collate_fn_train(batch):
     visibs = torch.stack([b.visibs for b, _ in batch], dim=0)
     valids = torch.stack([b.valids for b, _ in batch], dim=0)
     dname = [b.dname for b, _ in batch]
+    trajs3d = None
+    trajs3d_valids = None
+    if batch and getattr(batch[0][0], "trajs3d", None) is not None:
+        trajs3d = torch.stack([b.trajs3d for b, _ in batch], dim=0)
+    if batch and getattr(batch[0][0], "trajs3d_valids", None) is not None:
+        trajs3d_valids = torch.stack([b.trajs3d_valids for b, _ in batch], dim=0)
 
     return (
         VideoData(
@@ -126,6 +143,8 @@ def collate_fn_train(batch):
             trajs=trajs,
             visibs=visibs,
             valids=valids,
+            trajs3d=trajs3d,
+            trajs3d_valids=trajs3d_valids,
             dname=dname,
         ),
         gotit,

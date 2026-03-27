@@ -76,6 +76,8 @@ def collect_completed_subject_tracks(subject_gt_dir, position_mode, gt_scale):
     point_xys = []
     point_visibs = []
     point_valids = []
+    point_xyzs3d = []
+    point_xyzs3d_valid = []
     point_review_flags = []
     point_names = []
 
@@ -89,9 +91,23 @@ def collect_completed_subject_tracks(subject_gt_dir, position_mode, gt_scale):
         if traj is None or len(traj) < 2:
             continue
 
+        xyz_path = pos_dir / "_xyz.json"
+        if xyz_path.exists():
+            xyz = np.asarray(json.load(open(xyz_path)), dtype=np.float32)
+            if xyz.ndim == 2 and xyz.shape[0] == len(traj) and xyz.shape[1] == 3:
+                xyz_valid = np.ones(len(traj), dtype=np.float32)
+            else:
+                xyz = np.zeros((len(traj), 3), dtype=np.float32)
+                xyz_valid = np.zeros(len(traj), dtype=np.float32)
+        else:
+            xyz = np.zeros((len(traj), 3), dtype=np.float32)
+            xyz_valid = np.zeros(len(traj), dtype=np.float32)
+
         point_xys.append(traj)
         point_visibs.append(np.ones(len(traj), dtype=np.float32))
         point_valids.append(np.ones(len(traj), dtype=np.float32))
+        point_xyzs3d.append(xyz)
+        point_xyzs3d_valid.append(xyz_valid)
         point_review_flags.append(load_review_flags(pos_dir, len(traj)))
         point_names.append(pos_dir.name)
 
@@ -102,6 +118,8 @@ def collect_completed_subject_tracks(subject_gt_dir, position_mode, gt_scale):
         "point_xys": np.stack(point_xys, axis=1),
         "point_visibs": np.stack(point_visibs, axis=1),
         "point_xys_valid": np.stack(point_valids, axis=1),
+        "point_xyzs3d": np.stack(point_xyzs3d, axis=1),
+        "point_xyzs3d_valid": np.stack(point_xyzs3d_valid, axis=1),
         "point_review_flags": np.stack(point_review_flags, axis=1),
         "point_names": np.asarray(point_names, dtype=object),
     }
@@ -199,6 +217,8 @@ def process_subject_completed(subject_id, args):
     point_xys = subject_tracks["point_xys"].copy()
     point_visibs = subject_tracks["point_visibs"].copy()
     point_valids = subject_tracks["point_xys_valid"].copy()
+    point_xyzs3d = subject_tracks["point_xyzs3d"].copy()
+    point_xyzs3d_valid = subject_tracks["point_xyzs3d_valid"].copy()
     point_review_flags = subject_tracks["point_review_flags"].copy()
     point_names = subject_tracks["point_names"]
 
@@ -223,6 +243,8 @@ def process_subject_completed(subject_id, args):
         window_xys = point_xys[start_idx:end_idx].copy()
         window_visibs = point_visibs[start_idx:end_idx].copy()
         window_valids = point_valids[start_idx:end_idx].copy()
+        window_xyzs3d = point_xyzs3d[start_idx:end_idx].copy()
+        window_xyzs3d_valid = point_xyzs3d_valid[start_idx:end_idx].copy()
         window_flags = point_review_flags[start_idx:end_idx].copy()
 
         filtered = filter_window_tracks(
@@ -238,6 +260,8 @@ def process_subject_completed(subject_id, args):
             continue
 
         window_xys, window_visibs, window_valids, window_names, track_mask = filtered
+        window_xyzs3d = window_xyzs3d[:, track_mask]
+        window_xyzs3d_valid = window_xyzs3d_valid[:, track_mask]
         window_flags = window_flags[:, track_mask]
 
         frames_dir = sample_dir / 'frames'
@@ -252,6 +276,8 @@ def process_subject_completed(subject_id, args):
             window_visibs,
             window_valids,
             {
+                "point_xyzs3d": window_xyzs3d.astype(np.float32),
+                "point_xyzs3d_valid": window_xyzs3d_valid.astype(np.float32),
                 "point_review_flags": window_flags.astype(np.float32),
                 "point_names": np.asarray(window_names, dtype=object),
                 "subject_id": subject_id,
@@ -342,6 +368,13 @@ def process_subject_short(subject_id, args):
             if float(valids.sum()) < args.min_valid_frames:
                 continue
 
+            if track3 is not None:
+                points3 = np.asarray(track3.get("keypoints", []), dtype=np.float32)
+                xyz_valid = np.ones((length, 1), dtype=np.float32)
+            else:
+                points3 = np.zeros((length, 3), dtype=np.float32)
+                xyz_valid = np.zeros((length, 1), dtype=np.float32)
+
             sample_name = f"{subject_id}_{pos_dir.name}_t{int(track_id):06d}_s{start_frame:03d}_l{length:03d}"
             sample_dir = Path(args.output_dir) / sample_name
             if (sample_dir / 'annot.npy').exists():
@@ -360,6 +393,8 @@ def process_subject_short(subject_id, args):
                 visibs,
                 valids,
                 {
+                    "point_xyzs3d": points3[:, None, :].astype(np.float32),
+                    "point_xyzs3d_valid": xyz_valid.astype(np.float32),
                     "point_names": np.asarray([pos_dir.name], dtype=object),
                     "subject_id": subject_id,
                     "cam_id": int(config['cam']),

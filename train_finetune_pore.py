@@ -188,6 +188,7 @@ def create_pools(n_pool=50, min_size=10):
         "seq_loss_invisible",
         "vis_loss",
         "conf_loss",
+        "loss_3d_vel",
         "total_loss",
     ]:
         pools[pool_name] = utils.misc.SimplePool(n_pool, version="np", min_size=min_size)
@@ -231,12 +232,67 @@ def fetch_optimizer(args, model):
     return optimizer, scheduler
 
 
+def compute_3d_motion_weights(trajs3d, trajs3d_valids, alpha=0.5, min_weight=0.5, max_weight=1.5):
+    if trajs3d is None or trajs3d_valids is None:
+        return None
+
+    b, t, n, _ = trajs3d.shape
+    weights = torch.ones((b, t, n), device=trajs3d.device, dtype=trajs3d.dtype)
+    if t < 2:
+        return weights * trajs3d_valids
+
+    vel3d = torch.linalg.vector_norm(trajs3d[:, 1:] - trajs3d[:, :-1], dim=-1)
+    vel_valid = trajs3d_valids[:, 1:] * trajs3d_valids[:, :-1]
+
+    frame_speed = torch.zeros((b, t, n), device=trajs3d.device, dtype=trajs3d.dtype)
+    frame_count = torch.zeros((b, t, n), device=trajs3d.device, dtype=trajs3d.dtype)
+    frame_speed[:, :-1] += vel3d
+    frame_speed[:, 1:] += vel3d
+    frame_count[:, :-1] += vel_valid
+    frame_count[:, 1:] += vel_valid
+    frame_speed = frame_speed / (frame_count + 1e-6)
+
+    mean_speed = (frame_speed * trajs3d_valids).sum(dim=1, keepdim=True) / (trajs3d_valids.sum(dim=1, keepdim=True) + 1e-6)
+    norm_speed = frame_speed / (mean_speed + 1e-6)
+    weights = 1.0 + alpha * (norm_speed - 1.0)
+    weights = torch.clamp(weights, min_weight, max_weight)
+    weights = weights * trajs3d_valids
+    return weights
+
+
+def compute_3d_velocity_loss(pred_trajs, gt_trajs, valids, visibs, trajs3d, trajs3d_valids, alpha=0.5, min_weight=0.5, max_weight=1.5):
+    if trajs3d is None or trajs3d_valids is None:
+        return None
+    if pred_trajs.shape[1] < 2:
+        return None
+
+    gt_vel = gt_trajs[:, 1:] - gt_trajs[:, :-1]
+    pred_vel = pred_trajs[:, 1:] - pred_trajs[:, :-1]
+    pair_valid = valids[:, 1:] * valids[:, :-1]
+    pair_vis = visibs[:, 1:] * visibs[:, :-1]
+    pair_3d_valid = trajs3d_valids[:, 1:] * trajs3d_valids[:, :-1]
+    mask = pair_valid * pair_vis * pair_3d_valid
+
+    frame_weights = compute_3d_motion_weights(
+        trajs3d, trajs3d_valids, alpha=alpha, min_weight=min_weight, max_weight=max_weight
+    )
+    if frame_weights is None:
+        return None
+    pair_weights = 0.5 * (frame_weights[:, 1:] + frame_weights[:, :-1])
+    mask = mask * pair_weights
+
+    vel_loss = (pred_vel - gt_vel).abs().mean(dim=-1)
+    return utils.basic.reduce_masked_mean(vel_loss, mask)
+
+
 def forward_batch_sparse(batch, model, args, sw, inference_iters):
     rgbs = batch.video
     trajs_g = batch.trajs
     vis_g = batch.visibs
     valids = batch.valids
     dname = batch.dname
+    trajs3d_g = batch.trajs3d
+    trajs3d_valids = batch.trajs3d_valids
 
     batch_size, t_frames, channels, height, width = rgbs.shape
     assert channels == 3
@@ -336,6 +392,22 @@ def forward_batch_sparse(batch, model, args, sw, inference_iters):
         + confidence_loss.mean()
     )
 
+    loss_3d_vel = None
+    if args.lambda_3d_vel_loss > 0.0 and trajs3d_g is not None and trajs3d_valids is not None:
+        loss_3d_vel = compute_3d_velocity_loss(
+            trajs_e,
+            trajs_g,
+            valids,
+            vis_g,
+            trajs3d_g,
+            trajs3d_valids,
+            alpha=args.motion_weight_alpha,
+            min_weight=args.motion_weight_min,
+            max_weight=args.motion_weight_max,
+        )
+        if loss_3d_vel is not None:
+            total_loss = total_loss + args.lambda_3d_vel_loss * loss_3d_vel
+
     metrics = {}
     if sw is not None and sw.save_scalar:
         metrics["dname"] = dname[0]
@@ -344,6 +416,8 @@ def forward_batch_sparse(batch, model, args, sw, inference_iters):
         metrics["vis_loss"] = vis_loss.item()
         metrics["conf_loss"] = confidence_loss.mean().item()
         metrics["total_loss"] = total_loss.item()
+        if loss_3d_vel is not None:
+            metrics["loss_3d_vel"] = loss_3d_vel.item()
 
         sx_ = (width - 1) / 255.0
         sy_ = (height - 1) / 255.0
@@ -655,6 +729,10 @@ if __name__ == "__main__":
     parser.add_argument("--no_augs", dest="use_augs", action="store_false")
     parser.add_argument("--random_seq_len", default=False, action="store_true")
     parser.add_argument("--use_huber_loss", default=False, action="store_true")
+    parser.add_argument("--lambda_3d_vel_loss", type=float, default=0.0, help="3D-aware 2D velocity loss 权重")
+    parser.add_argument("--motion_weight_alpha", type=float, default=0.5, help="3D 运动权重强度")
+    parser.add_argument("--motion_weight_min", type=float, default=0.5, help="3D 运动权重下界")
+    parser.add_argument("--motion_weight_max", type=float, default=1.5, help="3D 运动权重上界")
 
     parser.add_argument("--jitter_radius", type=float, default=2.0, help="在 GT 点周围抖动生成更多查询点")
     parser.add_argument("--jitter_copies", type=int, default=24, help="每个 GT 点生成多少个抖动副本")

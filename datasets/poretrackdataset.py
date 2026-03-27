@@ -102,10 +102,12 @@ class PoreTrackDataset(PointDataset):
             return self.seq_len
         return random.choice(valid_lengths)
 
-    def _add_jittered_points(self, trajs, visibs, valids):
+    def _add_jittered_points(self, trajs, visibs, valids, trajs3d, trajs3d_valids):
         all_trajs = [trajs]
         all_visibs = [visibs]
         all_valids = [valids]
+        all_trajs3d = [trajs3d]
+        all_trajs3d_valids = [trajs3d_valids]
 
         _, n_points, _ = trajs.shape
         for _ in range(self.jitter_copies):
@@ -113,11 +115,15 @@ class PoreTrackDataset(PointDataset):
             all_trajs.append(trajs + jitter)
             all_visibs.append(visibs.copy())
             all_valids.append(valids.copy())
+            all_trajs3d.append(trajs3d.copy())
+            all_trajs3d_valids.append(trajs3d_valids.copy())
 
         return (
             np.concatenate(all_trajs, axis=1),
             np.concatenate(all_visibs, axis=1),
             np.concatenate(all_valids, axis=1),
+            np.concatenate(all_trajs3d, axis=1),
+            np.concatenate(all_trajs3d_valids, axis=1),
         )
 
     def getitem_helper(self, index):
@@ -134,6 +140,8 @@ class PoreTrackDataset(PointDataset):
         trajs = annot_dict["point_xys"].astype(np.float32)
         visibs = annot_dict.get("point_visibs", np.ones(trajs.shape[:2], dtype=np.float32)).astype(np.float32)
         valids = annot_dict.get("point_xys_valid", np.ones(trajs.shape[:2], dtype=np.float32)).astype(np.float32)
+        trajs3d = annot_dict.get("point_xyzs3d", np.zeros(trajs.shape[:2] + (3,), dtype=np.float32)).astype(np.float32)
+        trajs3d_valids = annot_dict.get("point_xyzs3d_valid", np.zeros(trajs.shape[:2], dtype=np.float32)).astype(np.float32)
 
         seq_len = self._choose_seq_len()
         s_total = len(rgbs)
@@ -144,6 +152,8 @@ class PoreTrackDataset(PointDataset):
             trajs = trajs[start_ind:start_ind + seq_len]
             visibs = visibs[start_ind:start_ind + seq_len]
             valids = valids[start_ind:start_ind + seq_len]
+            trajs3d = trajs3d[start_ind:start_ind + seq_len]
+            trajs3d_valids = trajs3d_valids[start_ind:start_ind + seq_len]
         elif seq_len > s_total:
             return None, False
 
@@ -152,6 +162,8 @@ class PoreTrackDataset(PointDataset):
             trajs = np.flip(trajs, axis=[0]).copy()
             visibs = np.flip(visibs, axis=[0]).copy()
             valids = np.flip(valids, axis=[0]).copy()
+            trajs3d = np.flip(trajs3d, axis=[0]).copy()
+            trajs3d_valids = np.flip(trajs3d_valids, axis=[0]).copy()
 
         visible_valid = visibs * valids
         if self.only_first:
@@ -159,13 +171,15 @@ class PoreTrackDataset(PointDataset):
             trajs = trajs[:, first_ok]
             visibs = visibs[:, first_ok]
             valids = valids[:, first_ok]
+            trajs3d = trajs3d[:, first_ok]
+            trajs3d_valids = trajs3d_valids[:, first_ok]
 
         n_points = trajs.shape[1]
         if n_points < self.min_tracks:
             return None, False
 
         if self.jitter_tracks:
-            trajs, visibs, valids = self._add_jittered_points(trajs, visibs, valids)
+            trajs, visibs, valids, trajs3d, trajs3d_valids = self._add_jittered_points(trajs, visibs, valids, trajs3d, trajs3d_valids)
 
         crop_size = self.crop_size
         if self.use_augs and np.random.rand() < 0.95:
@@ -182,6 +196,7 @@ class PoreTrackDataset(PointDataset):
         ).astype(np.float32)
         visibs = visibs * in_bounds
         valids = valids * in_bounds
+        trajs3d_valids = trajs3d_valids * in_bounds
 
         finite_ok = np.sum(np.sum(np.abs(trajs), axis=-1) < 100000, axis=0) == len(rgbs)
         valid_ok = np.sum(valids, axis=0) >= self.min_valid_frames
@@ -189,12 +204,16 @@ class PoreTrackDataset(PointDataset):
         trajs = trajs[:, keep]
         visibs = visibs[:, keep]
         valids = valids[:, keep]
+        trajs3d = trajs3d[:, keep]
+        trajs3d_valids = trajs3d_valids[:, keep]
 
         if self.only_first:
             first_ok = np.nonzero((visibs[0] * valids[0]) > 0)[0]
             trajs = trajs[:, first_ok]
             visibs = visibs[:, first_ok]
             valids = valids[:, first_ok]
+            trajs3d = trajs3d[:, first_ok]
+            trajs3d_valids = trajs3d_valids[:, first_ok]
 
         n_points = trajs.shape[1]
         if n_points < self.min_tracks:
@@ -206,10 +225,14 @@ class PoreTrackDataset(PointDataset):
             trajs = np.tile(trajs, (1, repeat_factor, 1))
             visibs = np.tile(visibs, (1, repeat_factor))
             valids = np.tile(valids, (1, repeat_factor))
+            trajs3d = np.tile(trajs3d, (1, repeat_factor, 1))
+            trajs3d_valids = np.tile(trajs3d_valids, (1, repeat_factor))
 
         trajs = torch.from_numpy(trajs)
         visibs = torch.from_numpy(visibs)
         valids = torch.from_numpy(valids)
+        trajs3d = torch.from_numpy(trajs3d)
+        trajs3d_valids = torch.from_numpy(trajs3d_valids)
 
         crop_tensor = torch.tensor(crop_size).flip(0)[None, None] / 2.0
         close_pts_inds = torch.all(
@@ -219,6 +242,8 @@ class PoreTrackDataset(PointDataset):
         trajs = trajs[:, close_pts_inds]
         visibs = visibs[:, close_pts_inds]
         valids = valids[:, close_pts_inds]
+        trajs3d = trajs3d[:, close_pts_inds]
+        trajs3d_valids = trajs3d_valids[:, close_pts_inds]
 
         n_points = trajs.shape[1]
         if n_points < self.min_tracks:
@@ -228,12 +253,16 @@ class PoreTrackDataset(PointDataset):
             trajs = trajs.repeat(1, repeat_factor, 1)
             visibs = visibs.repeat(1, repeat_factor)
             valids = valids.repeat(1, repeat_factor)
+            trajs3d = trajs3d.repeat(1, repeat_factor, 1)
+            trajs3d_valids = trajs3d_valids.repeat(1, repeat_factor)
             n_points = trajs.shape[1]
 
         point_inds = torch.randperm(n_points)[:target_n]
         trajs = trajs[:, point_inds]
         visibs = visibs[:, point_inds]
         valids = valids[:, point_inds]
+        trajs3d = trajs3d[:, point_inds]
+        trajs3d_valids = trajs3d_valids[:, point_inds]
 
         rgbs = torch.from_numpy(rgbs).permute(0, 3, 1, 2).float()
 
@@ -242,6 +271,8 @@ class PoreTrackDataset(PointDataset):
             trajs=trajs.float(),
             visibs=visibs.float(),
             valids=valids.float(),
+            trajs3d=trajs3d.float(),
+            trajs3d_valids=trajs3d_valids.float(),
             dname=self.dname,
         )
         return sample, gotit
