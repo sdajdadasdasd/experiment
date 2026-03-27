@@ -54,6 +54,12 @@ SUBJECT_MAP = {
 }
 
 
+def parse_subjects(subjects_arg):
+    if not subjects_arg:
+        return sorted(SUBJECT_MAP.keys())
+    return sorted([s.strip() for s in subjects_arg.split(',') if s.strip()])
+
+
 def load_gt_trajectory(gt_dir):
     """
     加载 PoreTrack3D 的 GT 2D 轨迹。
@@ -264,7 +270,10 @@ def evaluate_all(args):
     # 收集所有评估结果
     all_results = []
     
-    for subject_id in sorted(SUBJECT_MAP.keys()):
+    for subject_id in parse_subjects(args.subjects):
+        if subject_id not in SUBJECT_MAP:
+            print(f'[跳过] 未知 subject: {subject_id}')
+            continue
         subject_gt = gt_root / subject_id
         if not subject_gt.exists():
             continue
@@ -461,6 +470,7 @@ def main():
     parser.add_argument('--output_csv', type=str, default='eval_results.csv', help='输出 CSV')
     parser.add_argument('--image_size', type=int, default=768, help='AllTracker 输入分辨率')
     parser.add_argument('--gt_scale', type=float, default=4.0, help='GT 坐标缩放因子 (DS4=4, DS2=2, 原始=1)')
+    parser.add_argument('--subjects', type=str, default='', help='逗号分隔的 subject 列表，空=全部')
     parser.add_argument('--compare', nargs='+', type=str, help='对比多个 CSV 结果文件')
     args = parser.parse_args()
     
