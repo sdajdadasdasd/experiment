@@ -68,19 +68,14 @@ def load_resume_checkpoint(model, optimizer, scheduler, resume_ckpt):
     return step
 
 
-def load_pretrained_weights_ddp(fabric, model, ckpt_init):
+def load_pretrained_weights_ddp(fabric, model, ckpt_init, init_from_v1=False):
     if ckpt_init:
-        utils.saveload.load(
-            None,
-            ckpt_init,
-            model,
-            optimizer=None,
-            scheduler=None,
-            ignore_load=None,
-            strict=True,
-            verbose=False,
-            weights_only=False,
-        )
+        checkpoint = torch.load(ckpt_init, map_location='cpu', weights_only=False)
+        state_dict = checkpoint['model'] if isinstance(checkpoint, dict) and 'model' in checkpoint else checkpoint
+        if init_from_v1 and hasattr(model, 'load_v1_compatible_state_dict'):
+            model.load_v1_compatible_state_dict(state_dict, verbose=(fabric.global_rank == 0))
+        else:
+            model.load_state_dict(state_dict, strict=True)
         if fabric.global_rank == 0:
             print("loaded weights from", ckpt_init)
         fabric.barrier()
@@ -89,13 +84,17 @@ def load_pretrained_weights_ddp(fabric, model, ckpt_init):
     url = "https://huggingface.co/aharley/alltracker/resolve/main/alltracker.pth"
     if fabric.global_rank == 0:
         print("downloading pretrained weights from", url)
-        state_dict = torch.hub.load_state_dict_from_url(url, map_location="cpu")
+        checkpoint = torch.hub.load_state_dict_from_url(url, map_location="cpu")
+        state_dict = checkpoint["model"]
     else:
         state_dict = None
 
     fabric.barrier()
     state_dict = fabric.broadcast(state_dict, src=0)
-    model.load_state_dict(state_dict["model"], strict=True)
+    if (init_from_v1 or hasattr(model, 'load_v1_compatible_state_dict')) and hasattr(model, 'load_v1_compatible_state_dict'):
+        model.load_v1_compatible_state_dict(state_dict, verbose=(fabric.global_rank == 0))
+    else:
+        model.load_state_dict(state_dict, strict=True)
     if fabric.global_rank == 0:
         print("loaded pretrained weights")
     fabric.barrier()
@@ -508,9 +507,13 @@ def run(model, args):
 
     batch_all = args.batch_size * max(torch.cuda.device_count(), 1)
     model_name = "%d" % batch_all
+    if args.model_version == 'v2':
+        model_name += 'v2'
     if args.use_augs:
         model_name += "A"
     model_name += "i%d" % args.inference_iters
+    if args.use_global_init:
+        model_name += "g"
     model_name += "_%s" % utils.basic.get_lr_str(args.lr)
     if args.mixed_precision:
         model_name += "m"
@@ -524,7 +527,7 @@ def run(model, args):
     model.cuda()
 
     if not args.resume_ckpt:
-        load_pretrained_weights_ddp(fabric, model, args.ckpt_init)
+        load_pretrained_weights_ddp(fabric, model, args.ckpt_init, init_from_v1=args.init_from_v1)
 
     if args.freeze_encoder:
         freeze_encoder(model)
@@ -692,6 +695,8 @@ def validate_args(args):
 
     if args.resume_ckpt and not os.path.isfile(args.resume_ckpt):
         raise FileNotFoundError(f"resume_ckpt 不存在: {args.resume_ckpt}")
+    if args.model_version == 'v2' and not os.path.isfile(args.dino_ckpt_path):
+        raise FileNotFoundError(f"dino_ckpt_path 不存在: {args.dino_ckpt_path}")
 
     step = args.seqlen // 2
     if args.seq_len_data < args.seqlen:
@@ -742,10 +747,17 @@ if __name__ == "__main__":
     parser.add_argument("--freeze_encoder", default=False, action="store_true")
     parser.add_argument("--unfreeze_step", type=int, default=999999, help="若 <= max_steps，则在该步解冻编码器；默认整个 run 保持冻结")
 
+    parser.add_argument("--model_version", type=str, default="v1", choices=["v1", "v2"], help="选择 AllTracker V1 或 V2")
+    parser.add_argument("--init_from_v1", default=False, action="store_true", help="在 V2 中只加载 V1 兼容头部权重")
+    parser.add_argument("--dino_ckpt_path", type=str, default="/media/alltracker/pretrained/dinov2_vitb14_reg4_pretrain.pth", help="V2 使用的 DINOv2 权重路径")
+    parser.add_argument("--freeze_dino", dest="freeze_dino", default=True, action="store_true", help="V2 中冻结 DINO backbone")
+    parser.add_argument("--no_freeze_dino", dest="freeze_dino", action="store_false", help="V2 中不冻结 DINO backbone")
+
     parser.add_argument("--seqlen", type=int, default=16, help="模型 window_len")
     parser.add_argument("--inference_iters", type=int, default=4)
     parser.add_argument("--dim", type=int, default=128)
     parser.add_argument("--hdim", type=int, default=128)
+    parser.add_argument("--use_global_init", default=False, action="store_true", help="启用 global correlation softmax warm-start (A1)")
 
     parser.add_argument("--save_freq", type=int, default=2000)
     parser.add_argument("--keep_latest", type=int, default=10, help="最多保留多少个最近 checkpoint")
@@ -755,9 +767,19 @@ if __name__ == "__main__":
     args.crop_size = (int(args.crop_size[0]), int(args.crop_size[1]))
     validate_args(args)
 
-    from nets.alltracker import Net
-
-    model = Net(args.seqlen, dim=args.dim, hdim=args.hdim)
+    if args.model_version == 'v2':
+        from nets.alltracker_v2 import NetV2
+        model = NetV2(
+            args.seqlen,
+            dim=args.dim,
+            hdim=args.hdim,
+            use_global_init=args.use_global_init,
+            dino_ckpt_path=args.dino_ckpt_path,
+            freeze_dino=args.freeze_dino,
+        )
+    else:
+        from nets.alltracker import Net
+        model = Net(args.seqlen, dim=args.dim, hdim=args.hdim, use_global_init=args.use_global_init)
 
     print("=" * 60)
     print("AllTracker PoreTrack3D 微调")
@@ -766,7 +788,12 @@ if __name__ == "__main__":
     print(f"学习率: {args.lr}")
     print(f"训练步数: {args.max_steps}")
     print(f"短轨迹长度: {args.seq_len_data}")
+    print(f"模型版本: {args.model_version}")
     print(f"冻结编码器: {args.freeze_encoder}")
+    print(f"Global warm-start: {args.use_global_init}")
+    if args.model_version == 'v2':
+        print(f"DINO 权重: {args.dino_ckpt_path}")
+        print(f"V1 partial init: {args.init_from_v1}")
     print(f"混合精度: {args.mixed_precision}")
     print(f"GPU数量: {torch.cuda.device_count()}")
     print("=" * 60)

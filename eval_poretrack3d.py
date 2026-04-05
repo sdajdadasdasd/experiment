@@ -60,6 +60,15 @@ def parse_subjects(subjects_arg):
     return sorted([s.strip() for s in subjects_arg.split(',') if s.strip()])
 
 
+def load_model_state_dict(model, ckpt_path, init_from_v1=False):
+    checkpoint = torch.load(ckpt_path, map_location='cpu', weights_only=False)
+    state_dict = checkpoint['model'] if isinstance(checkpoint, dict) and 'model' in checkpoint else checkpoint
+    if init_from_v1 and hasattr(model, 'load_v1_compatible_state_dict'):
+        model.load_v1_compatible_state_dict(state_dict, verbose=True)
+    else:
+        model.load_state_dict(state_dict, strict=True)
+
+
 def load_gt_trajectory(gt_dir):
     """
     加载 PoreTrack3D 的 GT 2D 轨迹。
@@ -245,22 +254,30 @@ def evaluate_all(args):
     
     # 加载模型
     sys.path.insert(0, '.')
-    from nets.alltracker import Net
-    import utils.saveload
-    
-    model = Net(16)  # window_len=16
-    
+    if args.model_version == 'v2':
+        from nets.alltracker_v2 import NetV2
+        model = NetV2(16, use_global_init=args.use_global_init, dino_ckpt_path=args.dino_ckpt_path)
+    else:
+        from nets.alltracker import Net
+        model = Net(16, use_global_init=args.use_global_init)
+
     if args.ckpt:
-        utils.saveload.load(None, args.ckpt, model, optimizer=None, scheduler=None,
-                           ignore_load=None, strict=True, verbose=False, weights_only=False)
+        load_model_state_dict(model, args.ckpt, init_from_v1=args.init_from_v1)
         model_name = Path(args.ckpt).stem
         print(f'加载微调权重: {args.ckpt}')
     else:
         url = "https://huggingface.co/aharley/alltracker/resolve/main/alltracker.pth"
-        state_dict = torch.hub.load_state_dict_from_url(url, map_location='cpu')
-        model.load_state_dict(state_dict['model'], strict=True)
+        state_dict = torch.hub.load_state_dict_from_url(url, map_location='cpu')['model']
+        if hasattr(model, 'load_v1_compatible_state_dict'):
+            model.load_v1_compatible_state_dict(state_dict, verbose=True)
+        else:
+            model.load_state_dict(state_dict, strict=True)
         model_name = 'original'
         print('加载原始权重')
+    if args.model_version == 'v2':
+        model_name += '_v2'
+    if args.use_global_init:
+        model_name += '_ginit'
     
     model.cuda()
     model.eval()
@@ -472,6 +489,10 @@ def main():
     parser.add_argument('--gt_scale', type=float, default=4.0, help='GT 坐标缩放因子 (DS4=4, DS2=2, 原始=1)')
     parser.add_argument('--subjects', type=str, default='', help='逗号分隔的 subject 列表，空=全部')
     parser.add_argument('--compare', nargs='+', type=str, help='对比多个 CSV 结果文件')
+    parser.add_argument('--model_version', type=str, default='v1', choices=['v1', 'v2'], help='选择 AllTracker V1 或 V2')
+    parser.add_argument('--init_from_v1', action='store_true', default=False, help='在 V2 中只加载 V1 兼容头部权重')
+    parser.add_argument('--dino_ckpt_path', type=str, default='/media/alltracker/pretrained/dinov2_vitb14_reg4_pretrain.pth', help='V2 使用的 DINOv2 权重路径')
+    parser.add_argument('--use_global_init', action='store_true', default=False, help='启用 global correlation softmax warm-start (A1)')
     args = parser.parse_args()
     
     if args.compare:

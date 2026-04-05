@@ -4,7 +4,16 @@ import torch.nn.functional as F
 import utils.misc
 import numpy as np
 
-from nets.blocks import CNBlockConfig, ConvNeXt, conv1x1, RelUpdateBlock, InputPadder, CorrBlock, BasicEncoder
+from nets.blocks import (
+    CNBlockConfig,
+    ConvNeXt,
+    conv1x1,
+    RelUpdateBlock,
+    InputPadder,
+    CorrBlock,
+    BasicEncoder,
+    global_correlation_softmax,
+)
 
 class Net(nn.Module):
     def __init__(
@@ -30,6 +39,7 @@ class Net(nn.Module):
             dim=128,
             hdim=128,
             init_weights=True,
+            use_global_init=False,
     ):
         super(Net, self).__init__()
 
@@ -43,6 +53,7 @@ class Net(nn.Module):
         self.corr_radius = corr_radius
         self.corr_channel = self.corr_levels * (self.corr_radius * 2 + 1) ** 2
         self.num_blocks = num_blocks
+        self.use_global_init = use_global_init
 
         self.use_feats8 = use_feats8
         self.use_basicencoder = use_basicencoder
@@ -299,9 +310,17 @@ class Net(nn.Module):
                 else:
                     feats8 = None
 
+                init_mask = None
+                if self.use_global_init:
+                    init_mask = torch.as_tensor(
+                        visits[ara] == 0,
+                        device=device,
+                        dtype=torch.bool,
+                    ).view(1, S).repeat(B, 1)
+
                 flow_predictions, visconf_predictions, flows8, visconfs8, feats8 = self.forward_window(
                     fmap_anchor, fmaps2, visconfs8, iters=iters, flowfeat=feats8, flows8=flows8,
-                    is_training=is_training)
+                    is_training=is_training, init_mask=init_mask)
 
                 unpad_flow_predictions = []
                 unpad_visconf_predictions = []
@@ -341,9 +360,10 @@ class Net(nn.Module):
             flows8 = torch.zeros((B,2,H_pad//8,W_pad//8), dtype=dtype, device=device)
             visconfs8 = torch.zeros((B,2,H_pad//8,W_pad//8), dtype=dtype, device=device)
 
+            init_mask = torch.ones((B, 1), device=device, dtype=torch.bool) if self.use_global_init else None
             flow_predictions, visconf_predictions, flows8, visconfs8, feats8 = self.forward_window(
                 fmap_anchor, fmaps[:,1:2], visconfs8, iters=iters, flowfeat=None, flows8=flows8,
-                is_training=is_training)
+                is_training=is_training, init_mask=init_mask)
             unpad_flow_predictions = []
             unpad_visconf_predictions = []
             for i in range(len(flow_predictions)):
@@ -405,9 +425,10 @@ class Net(nn.Module):
                 
             fmap_anchor = fmaps[:,0]
             
+            init_mask = torch.ones((B, 1), device=device, dtype=torch.bool) if self.use_global_init else None
             flow_predictions, visconf_predictions, flows8, visconfs8, feats8 = self.forward_window(
                 fmap_anchor, fmaps[:,1:2], visconfs8, iters=iters, flowfeat=None, flows8=flows8,
-                is_training=is_training)
+                is_training=is_training, init_mask=init_mask)
             unpad_flow_predictions = []
             unpad_visconf_predictions = []
             for i in range(len(flow_predictions)):
@@ -450,9 +471,14 @@ class Net(nn.Module):
             flows8 = flows8.reshape(B*S,2,H_pad//8,W_pad//8).detach()
             visconfs8 = visconfs8.reshape(B*S,2,H_pad//8,W_pad//8).detach()
             
+            init_mask = None
+            if self.use_global_init:
+                ara_t = torch.as_tensor(ara, device=device, dtype=torch.long)
+                init_mask = (~full_visited[ara_t]).view(1, S).repeat(B, 1)
+
             flow_predictions, visconf_predictions, flows8, visconfs8, _ = self.forward_window(
                 fmap_anchor, fmaps2, visconfs8, iters=iters, flowfeat=None, flows8=flows8,
-                is_training=is_training)
+                is_training=is_training, init_mask=init_mask)
 
             unpad_flow_predictions = []
             unpad_visconf_predictions = []
@@ -487,7 +513,17 @@ class Net(nn.Module):
             
         return full_flows, full_visconfs, all_flow_preds, all_visconf_preds
         
-    def forward_window(self, fmap1_single, fmaps2, visconfs8, iters=None, flowfeat=None, flows8=None, sw=None, is_training=False):
+    def forward_window(
+            self,
+            fmap1_single,
+            fmaps2,
+            visconfs8,
+            iters=None,
+            flowfeat=None,
+            flows8=None,
+            sw=None,
+            is_training=False,
+            init_mask=None):
         B,S,C,H8,W8 = fmaps2.shape
         device = fmaps2.device
         dtype = fmaps2.dtype
@@ -501,6 +537,16 @@ class Net(nn.Module):
         fmap2 = fmaps2.reshape(B*(S),C,H8,W8).contiguous()
 
         visconfs8 = visconfs8.reshape(B*(S),2,H8,W8).contiguous()
+
+        if self.use_global_init:
+            global_init = global_correlation_softmax(fmap1, fmap2).to(dtype).detach()
+            if flows8 is None:
+                flows8 = global_init
+            elif init_mask is None:
+                flows8 = global_init
+            else:
+                init_mask = init_mask.reshape(B*S, 1, 1, 1).to(device=device, dtype=torch.bool)
+                flows8 = torch.where(init_mask, global_init, flows8)
 
         corr_fn = CorrBlock(fmap1, fmap2, self.corr_levels, self.corr_radius)
 

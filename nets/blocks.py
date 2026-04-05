@@ -45,6 +45,32 @@ class InputPadder:
         c = [self._pad[2], ht-self._pad[3], self._pad[0], wd-self._pad[1]]
         return x[..., c[0]:c[1], c[2]:c[3]]
 
+
+def coords_grid(batch, ht, wd, device=None, dtype=torch.float32):
+    ys, xs = torch.meshgrid(
+        torch.arange(ht, device=device, dtype=dtype),
+        torch.arange(wd, device=device, dtype=dtype),
+        indexing='ij',
+    )
+    coords = torch.stack((xs, ys), dim=0)
+    return coords.unsqueeze(0).repeat(batch, 1, 1, 1)
+
+def global_correlation_softmax(feature0, feature1):
+    """Estimate dense flow from full all-pairs correlation via softmax matching."""
+    b, c, h, w = feature0.shape
+    feature0 = feature0.view(b, c, -1).permute(0, 2, 1)  # B,HW,C
+    feature1 = feature1.view(b, c, -1)  # B,C,HW
+
+    correlation = torch.matmul(feature0, feature1).view(b, h, w, h, w)
+    correlation = correlation / math.sqrt(c)
+
+    init_grid = coords_grid(b, h, w, device=correlation.device, dtype=correlation.dtype)
+    grid = init_grid.view(b, 2, -1).permute(0, 2, 1)  # B,HW,2
+
+    prob = F.softmax(correlation.view(b, h * w, h * w), dim=-1)
+    correspondence = torch.matmul(prob, grid).view(b, h, w, 2).permute(0, 3, 1, 2)
+    return correspondence - init_grid
+
 def bilinear_sampler(
         input, coords,
         align_corners=True,
